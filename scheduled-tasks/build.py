@@ -1,10 +1,10 @@
-"""Build the three daily scheduled-task prompts from one shared text.
+"""Build the daily scheduled-task prompts from one shared text.
 
-The repositories are expected next to astro-common (../alternative-web, ../anglais-gratuit, ../bonetgratuit).
+The repositories are expected next to astro-common (../alternative-web, ../anglais-gratuit, ../bonetgratuit, ../simplygoodfood).
 
     python3 scheduled-tasks/build.py            write docs/scheduled-task.md in each repository
     python3 scheduled-tasks/build.py --check    only compare: exit 1 if a docs file differs from the generated text
-    python3 scheduled-tasks/build.py --print <site>   print one prompt (alt-web, anglais-gratuit, bonetgratuit), to paste into the task
+    python3 scheduled-tasks/build.py --print <site>   print one prompt (alt-web, anglais-gratuit, bonetgratuit, simplygoodfood), to paste into the task
 
 Changing a docs file changes nothing on claude.ai: update the scheduled task with the new prompt too.
 """
@@ -38,6 +38,14 @@ SITES = {
         name="bonetgratuit daily rewrite",
         cron="0 6 * * *",
         when="every day at 06:00 UTC (07:00 Paris in winter, 08:00 in summer)",
+    ),
+    "simplygoodfood": dict(
+        path="simplygoodfood",
+        repo="simplygoodfood",
+        trigger="trig_018qUoMJQjECaYM93ef4Qcvf",
+        name="simplygoodfood daily recipe",
+        cron="CRON_TZ=Europe/Paris 7 10 * * *",
+        when="every day at 10:07 Paris time",
     ),
 }
 
@@ -77,6 +85,16 @@ STEP4_TAIL_TO_END = """   Every commit message ends with a blank line and `Co-Au
 7. Clean up: if this run made no commit in step 4, run `git checkout -q --detach origin/develop && git branch -D daily-rewrites`, so commits already on `develop` aren't reported as unpushed. If the end-of-run check still says commits are unpushed, don't push them: check they are on `origin/develop` and say so.
 8. End with a short report: what step 0 merged and whether step 0d synced `develop`, with the pull request links (or why nothing was merged); {report}; then the "Daily rewrites" pull request link.
 """
+
+STEP0C_SGF = STEP0C_PLAIN.replace(
+    " If that merge fails,",
+    " New recipes arrive on `main` as drafts, which the production build leaves out. If that merge fails,",
+)
+
+CANDIDATES = (
+    "awk '/^## Recipes/{f=1;next} /^## /{f=0} /<!--/{c=1} /-->/{c=0;next} f && !c && /^- /' "
+    "src/content/candidate-list.md | wc -l"
+)
 
 # ---------------------------------------------------------------- per site
 
@@ -121,6 +139,25 @@ PARTS = {
         done='If `next-rewrite.mjs` returns no page: notify "all pages are rewritten. Merge the Daily rewrites pull request into develop and delete the daily task.", disable this scheduled task ({trigger}) if you have a tool for it, and commit nothing.',
         report="the skill's report (page, cost, length, sources and whether the resource's website could be read, the humanizer's main changes, rating, pages left)",
     ),
+    "simplygoodfood": dict(
+        intro="Daily task on Simply Good Food, alternating by day: add one new recipe as a draft, with photos, or rewrite one existing recipe, each with its French and German translations. Work unattended: never wait for an answer.",
+        step0c=STEP0C_SGF,
+        browser="If a source can only be read with a browser, also run `npx playwright install chromium` once.",
+        task="""3. Choose today's task. `node -e "console.log(Math.floor(Date.now()/86400000)%2===0?'new-recipe':'rewrite')"` gives the planned one: `new-recipe` on even days (days since 1970-01-01, UTC), `rewrite` on odd days. Today's queues: `node scripts/next-rewrite.mjs --json` (`"id": null` means no page is left to rewrite) and `""" + CANDIDATES + """` (the number of candidates under `## Recipes`). When the planned task's queue is empty, do the other one; when both are empty, today's task is `done` (step 6).
+   - `rewrite`: run the daily-rewrite skill (.claude/skills/daily-rewrite/SKILL.md). It picks the next page with `node scripts/next-rewrite.mjs --json` and rewrites it with the recipe-text skill, with the French and German translations.
+   - `new-recipe`: run the new-recipe-page skill (.claude/skills/new-recipe-page/SKILL.md) without a topic. It takes the first candidate under `## Recipes` of `src/content/candidate-list.md`, writes the page with the recipe-text skill (French and German included), adds the photos with the recipe-images skill, deletes the candidate's line and checks the draft with `node scripts/check-draft.mjs <id>`. Move at most three candidates to `## Rejected` (already on the site, or the source page is gone, a stub or has no quantities), with the reason and today's date; after three, stop the new recipe and commit only the candidate list. The recipe stays `status: draft`: never publish it.
+     - Photos: Pixabay needs `PIXABAY_API_KEY`. If the environment has it, run `printf 'PIXABAY_API_KEY=%s\\n' "$PIXABAY_API_KEY" > .env` and follow the recipe-images skill as written. Otherwise skip Pixabay and take the photos from Wikimedia Commons only (`scripts/commons-photo.mjs`), and to remove a wrong one run `PIXABAY_API_KEY=none node scripts/fetch-images.mjs --reject <id>-<N> --no-refill` (no `--env-file`). `.env` is git-ignored: never commit it. Look at every photo before keeping it. No fitting photo is fine for a draft: the page keeps the category icon.
+   - Either way, run the `humanizer` skill (.claude/skills/humanizer/SKILL.md; read the whole file if the Skill tool can't load it) as a separate pass over the new English text, in file mode, even if the page already has `humanized: humanizer`. Don't just apply its rules from memory. Then rerun `node scripts/text-stats.mjs <id>` and evaluate the final text.
+""",
+        commit="""4. Commit, only if `npx -y pnpm check` and `npx -y pnpm test` pass, only these files:
+   - after a rewrite: `src/content/items/<id>.md`, `src/content/items/fr/<id>.md`, `src/content/items/de/<id>.md` and `data/ai-evaluations.yaml`, message `Daily rewrite: <id>`;
+   - after a new recipe: those four files, `src/content/candidate-list.md`, the photos that exist (`public/assets/images/food/<id>-*.jpg`, `public/assets/images/thumbnails/<id>.jpg`), `data/image-credits.yaml` and `data/image-rejected.yaml` if they changed, and `src/content/tags.yaml` and `src/content/tag-names.yaml` if the recipe added tags, message `Daily new recipe: <id> (draft)`;
+   - if candidates were only rejected: `src/content/candidate-list.md`, message `Daily candidates: rejected <names>`.
+   Check `git status --short` before committing: nothing else, and never `.env`.
+""",
+        done='If today\'s task is `done`: notify "all recipes are rewritten and the candidate list is empty. Merge the Daily rewrites pull request into develop, then add candidates or delete the daily task.", disable this scheduled task ({trigger}) if you have a tool for it, and commit nothing.',
+        report="today's task; for a rewrite: the daily-rewrite skill's report (page and diet, sources, rating and flags, source set, suggestions, pages left); for a new recipe: the candidate and any rejected ones with reasons, id, diet, price, difficulty, new tags, sources, the humanizer's main changes, rating, the photos kept and their source (Pixabay or Commons only), the check-draft result, candidates left, and a reminder that it is a draft to check before publishing",
+    ),
 }
 
 
@@ -149,7 +186,7 @@ The cloud scheduled task (claude.ai routine) that does this site's daily work. T
 - Connectors: none
 - Tools: Bash, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch, Skill, TodoWrite
 
-The three daily tasks (alt-web, anglais-gratuit, bonetgratuit) share the same text for the rules and steps 0–2 and 4–8; only the introduction, step 0c (alt-web keeps the candidate list off `main`), step 3, the commit list, step 6 and the report differ. This file is generated by `astro-common/scheduled-tasks/build.py`: change the prompt there, not here.
+The daily tasks (alt-web, anglais-gratuit, bonetgratuit, simplygoodfood) share the same text for the rules and steps 0–2 and 4–8; only the introduction, step 0c (alt-web keeps the candidate list off `main`), step 3, the commit list, step 6 and the report differ. This file is generated by `astro-common/scheduled-tasks/build.py`: change the prompt there, not here.
 
 {mark}
 
